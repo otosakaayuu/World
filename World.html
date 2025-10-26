@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Visualisasi Planet Bumi Detail</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            overflow: hidden;
+            font-family: 'Inter', sans-serif;
+            background-color: #000;
+        }
+        #earth-canvas {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+        }
+        #info {
+            position: absolute;
+            bottom: 2rem;
+            left: 50%;
+            transform: translateX(-50%);
+            text-align: center;
+            color: white;
+            background-color: rgba(0,0,0,0.5);
+            padding: 1rem 1.5rem;
+            border-radius: 12px;
+            max-width: 90%;
+            font-size: 0.9rem;
+            opacity: 0.7;
+        }
+    </style>
+</head>
+<body class="bg-black">
+    <canvas id="earth-canvas"></canvas>
+    <div id="info" class="rounded-lg shadow-xl">
+        Klik-kiri + Drag: Putar | Scroll: Zoom | Klik-kanan + Drag: Geser
+    </div>
+
+    <!-- Shader untuk Atmosfer (Sama seperti sebelumnya) -->
+    <script type="x-shader/x-vertex" id="atmosphereVertexShader">
+        varying vec3 vNormal;
+        void main() {
+            vNormal = normalize( normalMatrix * normal );
+            gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 );
+        }
+    </script>
+    
+    <script type="x-shader/x-fragment" id="atmosphereFragmentShader">
+        varying vec3 vNormal;
+        void main() {
+            float intensity = pow( 1.0 - abs( vNormal.z ), 4.0 );
+            gl_FragColor = vec4( 0.5, 0.8, 1.0, 1.0 ) * intensity * 0.8;
+        }
+    </script>
+
+    <!-- Impor Three.js dan Kontrol -->
+    <script type="module">
+        import * as THREE from 'https://cdn.skypack.dev/three@0.128.0';
+        import { OrbitControls } from 'https://cdn.skypack.dev/three@0.128.0/examples/jsm/controls/OrbitControls.js';
+
+        let scene, camera, renderer, controls;
+        let earthMesh, cloudMesh, atmosphereMesh;
+        let airplaneTemplate;
+        const activeFlights = [];
+        const clock = new THREE.Clock();
+
+        const TEXTURE_PATH = 'https://threejs.org/examples/textures/planets/';
+        const DAY_MAP_URL = TEXTURE_PATH + 'earth_atmos_2048.jpg';
+        const NIGHT_MAP_URL = TEXTURE_PATH + 'earth_lights_2048.png';
+        const SPECULAR_MAP_URL = TEXTURE_PATH + 'earth_specular_2048.jpg';
+        const NORMAL_MAP_URL = TEXTURE_PATH + 'earth_normal_2048.jpg';
+        const CLOUD_MAP_URL = TEXTURE_PATH + 'earth_clouds_1024.png';
+
+
+        function createAirplaneTemplate() {
+            const plane = new THREE.Group();
+            const material = new THREE.MeshBasicMaterial({ color: 0xFFFF00 });
+
+            const bodyGeo = new THREE.CylinderGeometry(0.01, 0.015, 0.2, 8);
+            const body = new THREE.Mesh(bodyGeo, material);
+            body.rotation.z = Math.PI / 2;
+            plane.add(body);
+
+            const wingGeo = new THREE.BoxGeometry(0.02, 0.2, 0.01);
+            const wing = new THREE.Mesh(wingGeo, material);
+            wing.position.y = 0.01;
+            plane.add(wing);
+
+            const tailGeo = new THREE.BoxGeometry(0.01, 0.08, 0.01);
+            const tail = new THREE.Mesh(tailGeo, material);
+            tail.position.x = -0.09;
+            tail.position.y = 0.02;
+            plane.add(tail);
+
+            plane.scale.set(0.15, 0.15, 0.15);
+            
+            return plane;
+        }
+
+
+        function latLonToVector3(lat, lon, radius) {
+            const phi = (90 - lat) * (Math.PI / 180);
+            const theta = (lon + 180) * (Math.PI / 180);
+            const x = -(radius * Math.sin(phi) * Math.cos(theta));
+            const z = (radius * Math.sin(phi) * Math.sin(theta));
+            const y = (radius * Math.cos(phi));
+            return new THREE.Vector3(x, y, z);
+        }
+
+        function spawnAirplane(startCoords, endCoords) {
+            const radius = 1.03;
+            
+            const startVec = latLonToVector3(startCoords.lat, startCoords.lon, radius);
+            const endVec = latLonToVector3(endCoords.lat, endCoords.lon, radius);
+
+            const midpoint = new THREE.Vector3().addVectors(startVec, endVec).multiplyScalar(0.5);
+            midpoint.normalize().multiplyScalar(radius * 1.2);
+
+            const curve = new THREE.QuadraticBezierCurve3(
+                startVec,
+                midpoint,
+                endVec
+            );
+
+            const airplaneMesh = airplaneTemplate.clone();
+            airplaneMesh.position.copy(startVec);
+            scene.add(airplaneMesh);
+
+            activeFlights.push({
+                mesh: airplaneMesh,
+                path: curve,
+                progress: 0,
+                speed: 0.02 + Math.random() * 0.03
+            });
+        }
+
+
+        function init() {
+            scene = new THREE.Scene();
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 0, 3); 
+
+            renderer = new THREE.WebGLRenderer({ 
+                canvas: document.getElementById('earth-canvas'), 
+                antialias: true 
+            });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.05;
+            controls.minDistance = 1.5; 
+            controls.maxDistance = 10;
+
+            const ambientLight = new THREE.AmbientLight(0x111111);
+            scene.add(ambientLight);
+            const sunLight = new THREE.DirectionalLight(0xFFFFFF, 1.0);
+            sunLight.position.set(5, 3, 5); 
+            scene.add(sunLight);
+
+            const textureLoader = new THREE.TextureLoader();
+
+            const atmosphereMaterial = new THREE.ShaderMaterial({
+                vertexShader: document.getElementById('atmosphereVertexShader').textContent,
+                fragmentShader: document.getElementById('atmosphereFragmentShader').textContent,
+                blending: THREE.AdditiveBlending,
+                side: THREE.BackSide,
+                transparent: true
+            });
+            const atmosphereGeometry = new THREE.SphereGeometry(1.2, 64, 64);
+            atmosphereMesh = new THREE.Mesh(atmosphereGeometry, atmosphereMaterial);
+            scene.add(atmosphereMesh);
+
+
+            const earthGeometry = new THREE.SphereGeometry(1.0, 64, 64);
+            const earthMaterial = new THREE.MeshStandardMaterial({
+                map: textureLoader.load(DAY_MAP_URL),
+                normalMap: textureLoader.load(NORMAL_MAP_URL),
+                specularMap: textureLoader.load(SPECULAR_MAP_URL),
+                roughness: 0.7,
+                metalness: 0.1,
+                emissiveMap: textureLoader.load(NIGHT_MAP_URL),
+                emissive: new THREE.Color(0xFFFFFF),
+                emissiveIntensity: 1.0
+            });
+            earthMesh = new THREE.Mesh(earthGeometry, earthMaterial);
+            scene.add(earthMesh);
+
+
+            const cloudGeometry = new THREE.SphereGeometry(1.02, 64, 64);
+            const cloudMaterial = new THREE.MeshPhongMaterial({
+                map: textureLoader.load(CLOUD_MAP_URL),
+                alphaMap: textureLoader.load(CLOUD_MAP_URL),
+                transparent: true,
+                opacity: 0.8
+            });
+            cloudMesh = new THREE.Mesh(cloudGeometry, cloudMaterial);
+            scene.add(cloudMesh);
+
+            airplaneTemplate = createAirplaneTemplate();
+
+
+            const flightRoutes = [
+                { start: { lat: 51.50, lon: -0.12 }, end: { lat: 40.71, lon: -74.00 } },
+                { start: { lat: 35.68, lon: 139.69 }, end: { lat: 34.05, lon: -118.24 } },
+                { start: { lat: 23.12, lon: 113.26 }, end: { lat: 39.90, lon: 116.40 } },
+                { start: { lat: -33.86, lon: 151.20 }, end: { lat: 34.05, lon: -118.24 } },
+                { start: { lat: 19.07, lon: 72.87 }, end: { lat: 25.20, lon: 55.27 } },
+                { start: { lat: 51.50, lon: -0.12 }, end: { lat: 25.20, lon: 55.27 } },
+                { start: { lat: -6.20, lon: 106.84 }, end: { lat: -33.86, lon: 151.20 } },
+                { start: { lat: -6.20, lon: 106.84 }, end: { lat: 35.68, lon: 139.69 } },
+            ];
+
+            flightRoutes.forEach(route => {
+                spawnAirplane(route.start, route.end);
+            });
+
+            window.addEventListener('resize', onWindowResize, false);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const delta = clock.getDelta();
+
+            earthMesh.rotation.y += 0.05 * delta;
+            cloudMesh.rotation.y += 0.06 * delta;
+            atmosphereMesh.rotation.y += 0.05 * delta;
+
+            activeFlights.forEach(flight => {
+                flight.progress += flight.speed * delta;
+                
+                if (flight.progress > 1) {
+                    flight.progress = 0;
+                }
+
+                const currentPos = flight.path.getPointAt(flight.progress);
+                flight.mesh.position.copy(currentPos);
+
+                const nextProgress = (flight.progress + 0.001) % 1.0;
+                const nextPos = flight.path.getPointAt(nextProgress);
+
+                flight.mesh.up.copy(currentPos.clone().normalize());
+
+                flight.mesh.lookAt(nextPos);
+            });
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        init();
+        animate();
+    
+    </script>
+</body>
+</html>
